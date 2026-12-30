@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -38,6 +39,8 @@ def valid_source(src):
         and 0 <= src["min"] <= src["max"] <= 24
         and src["size"] in (256, 512)
         and all(type(src.get(k, 0)) is int for k in ("dx", "dz"))
+        and type(src.get("threads", 6)) is int
+        and 1 <= src.get("threads", 6) <= 32
         and isinstance(src.get("headers", {}), dict)
         and isinstance(src.get("credit", ""), str)
     )
@@ -67,6 +70,30 @@ class Preferences:
                 self.error = str(e)
         except OSError as e:
             self.error = str(e)
+
+    def world_name(self, root):
+        aliases = self.data.get("worldAliases")
+        value = (
+            aliases.get(os.path.normcase(str(root)))
+            if isinstance(aliases, dict)
+            else None
+        )
+        return (
+            value.strip()
+            if isinstance(value, str) and value.strip()
+            else root.name or str(root)
+        )
+
+    def set_alias(self, root, value):
+        if not isinstance(self.data.get("worldAliases"), dict):
+            self.data["worldAliases"] = {}
+        aliases = self.data["worldAliases"]
+        key = os.path.normcase(str(root))
+        if value.strip():
+            aliases[key] = value.strip()
+        else:
+            aliases.pop(key, None)
+        self.save()
 
     def number(self, key, default, low, high):
         value = self.data.get(key)

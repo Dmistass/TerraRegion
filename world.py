@@ -45,35 +45,13 @@ def discover(path):
     )
 
 
-def clusters(files):
-    """Keep disconnected build sites reachable even across millions of blocks."""
-    remaining = set(files)
-    groups = []
-    while remaining:
-        todo = [remaining.pop()]
-        group = []
-        while todo:
-            x, z = todo.pop()
-            group.append((x, z))
-            for a in range(x - 1, x + 2):
-                for b in range(z - 1, z + 2):
-                    if (a, b) in remaining:
-                        remaining.remove((a, b))
-                        todo.append((a, b))
-        groups.append(sorted(group))
-    return sorted(groups, key=lambda g: (-len(g), g[0]))
-
-
-def scan(folder):
-    files = index(folder)
-    return files, clusters(files)
-
-
 def index(folder):
     files = {}
     single = folder.is_file()
     base = folder.parent if single else folder
     external = {}
+    selected = MCA.fullmatch(folder.name) if single else None
+    only = tuple(map(int, selected.groups())) if selected else None
     # Include external chunk edits in the render cache key.
     with os.scandir(base) as entries:
         for entry in entries:
@@ -95,6 +73,8 @@ def index(folder):
                 )
             elif m := re.fullmatch(r"c\.(-?\d+)\.(-?\d+)\.mcc", entry.name):
                 key = tuple(int(x) // 32 for x in m.groups())
+                if only is not None and key != only:
+                    continue
                 external.setdefault(key, []).append(
                     (entry.name, st.st_size, st.st_mtime_ns)
                 )

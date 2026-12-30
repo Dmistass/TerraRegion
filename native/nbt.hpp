@@ -111,7 +111,11 @@ inline State read_state(Cursor &c, int type) {
   } else {
     require(type == 10);
     c.fields([&](View k, int t) {
-      if ((k == "Name" || k == "name") && t == 8) {
+      if (k.empty() && t == 8) {
+        state = read_state(c, t);
+        return true;
+      }
+      if ((k == "Name" || k == "name" || k == "id") && t == 8) {
         state.first = c.str();
         return true;
       }

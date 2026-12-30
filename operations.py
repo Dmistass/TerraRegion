@@ -4,16 +4,19 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import struct
+import tempfile
 import time
 import uuid
-import zipfile
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
 
 import nbtlib
 
+import columns
+from archive_io import Archive
 from dimensions import datarange
 from render import terra_native
 from world import MCA, inflate
@@ -129,8 +132,61 @@ def group(d, k):
     return {name: records(d / name / filename(k)) for name in KINDS}
 
 
+class MergeSide:
+    """An entire dimension, a region within it, or an isolated terrain file."""
+
+    def __init__(self, path):
+        self.path = path.resolve()
+        self.key = None
+        self.base = self.path
+        self.terrain = self.base / "region"
+        self.flat = False
+        if not self.path.is_dir():
+            match = MCA.fullmatch(self.path.name)
+            if (
+                not match
+                or not self.path.is_file()
+                or self.path.parent.name.lower() in ("entities", "poi")
+            ):
+                raise ValueError(str(self.path))
+            self.key = tuple(map(int, match.groups()))
+            if self.path.name != filename(self.key):
+                raise ValueError(str(self.path))
+            self.terrain = self.path.parent
+            self.flat = self.terrain.name.lower() != "region"
+            self.base = self.terrain if self.flat else self.terrain.parent
+
+    def file(self, k):
+        if self.key is not None and self.key != k:
+            raise ValueError(f"{self.path} ≠ {filename(k)}")
+        return self.terrain / filename(k)
+
+    def read(self, k, kinds):
+        terrain = self.file(k)
+        return {
+            kind: records(
+                terrain if kind == "region" else self.base / kind / filename(k)
+            )
+            for kind in kinds
+        }
+
+
+def merge_pair(a, b):
+    left, right = MergeSide(a), MergeSide(b)
+    if left.terrain.resolve() == right.terrain.resolve() or (
+        left.key is not None and right.key is not None and left.key != right.key
+    ):
+        raise ValueError(f"{a} / {b}")
+    kinds = ("region",) if left.flat or right.flat else KINDS
+    return left, right, kinds
+
+
 def compare(a, b, k):
-    left, right = group(a, k), group(b, k)
+    return compare_region(*merge_pair(a, b), k)
+
+
+def compare_region(src, dest, kinds, k):
+    left, right = src.read(k, kinds), dest.read(k, kinds)
     slots = set().union(*(set(x) for x in (*left.values(), *right.values())))
     changes = {}
     for i in slots:
@@ -139,7 +195,7 @@ def compare(a, b, k):
         elif i not in left["region"] and i in right["region"]:
             changes[i] = "remove"
         else:
-            for name in KINDS:
+            for name in kinds:
                 l, r = left[name].get(i), right[name].get(i)
                 if (l is None) != (r is None) or (
                     l and l[1:] != r[1:] and decoded(l) != decoded(r)
@@ -168,12 +224,90 @@ def write_json(path, obj):
     tmp.replace(path)
 
 
-def export(d, keys, dest, archive=False, progress=lambda *_: None):
+def export_files(d, k, slots):
+    if slots is None:
+        for path in paths(d, k):
+            yield path.relative_to(d).as_posix(), path
+        return
+    entries = group(d, k)
+    slots = set(slots) & entries["region"].keys()
+    for name in KINDS:
+        subset = {i: r for i, r in entries[name].items() if i in slots}
+        if not subset:
+            continue
+        yield f"{name}/{filename(k)}", bytes(encode(subset))
+        for i, (_, _, ext) in subset.items():
+            if ext is not None:
+                yield f"{name}/{side(k, i)}", ext
+
+
+def busy(d):
+    try:
+        with locked(d):
+            return False
+    except (RuntimeError, OSError):
+        return True
+
+
+def stable_region(d, k, tmp):
+    """Copy one live region, including its sidecars. Verify after all reads."""
+    for attempt in range(3):
+        work = tmp / str(attempt)
+        try:
+            expected = {}
+            for kind in KINDS:
+                source = d / kind / filename(k)
+                if not source.exists():
+                    expected[source] = None
+                    continue
+                target = work / kind / source.name
+                target.parent.mkdir(parents=True)
+                shutil.copyfile(source, target)
+                expected[source] = digest(target)
+                with target.open("rb") as f:
+                    locations = f.read(4096)
+                    for i, (entry,) in enumerate(struct.iter_unpack(">I", locations)):
+                        if not entry:
+                            continue
+                        f.seek((entry >> 8) * 4096 + 4)
+                        codec = f.read(1)
+                        if codec and codec[0] & 128:
+                            ext = source.with_name(side(k, i))
+                            copied = target.with_name(ext.name)
+                            shutil.copyfile(ext, copied)
+                            expected[ext] = digest(copied)
+                for i, rec in records(target).items():
+                    validate(rec, k, i, kind == "region", None)
+            if expected[d / "region" / filename(k)] and all(
+                digest(path) == checksum for path, checksum in expected.items()
+            ):
+                return work
+        except (OSError, ValueError, RuntimeError, struct.error):
+            if attempt == 2:
+                raise
+        time.sleep(0.1)
+    raise OSError(
+        "Регион меняется во время копирования / Region changed during copy: "
+        + filename(k)
+    )
+
+
+def export(d, keys, dest, archive=False, progress=lambda *_: None, *, live=False):
     d = d.resolve()
     dest = dest.resolve()
     if dest.exists() or dest.is_relative_to(root(d)) or not keys:
         raise ValueError(str(dest))
-    tmp = dest.with_name(".terra-" + uuid.uuid4().hex)
+    with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".terra-") as work:
+        tmp = Path(work) / "export"
+        manifest = _write_export(d, keys, dest, tmp, archive, progress, live)
+        if dest.exists():
+            raise FileExistsError(dest)
+        tmp.rename(dest)
+        return manifest
+
+
+def _write_export(d, keys, dest, tmp, archive, progress, live):
+    plan = keys if isinstance(keys, dict) else dict.fromkeys(keys)
     manifest = {
         "dimension": str(d),
         "regions": sorted(keys),
@@ -181,53 +315,95 @@ def export(d, keys, dest, archive=False, progress=lambda *_: None):
         "bounds": datarange(d / "region"),
         "DataVersion": version(d),
     }
-    with locked(d), ExitStack() as stack:
-        minimum = sum((d / "region" / filename(k)).stat().st_size for k in keys)
+    if live:
+        manifest["live"] = True
+    with nullcontext() if live else locked(d), ExitStack() as stack:
+        minimum = sum(
+            (d / "region" / filename(k)).stat().st_size
+            for k, v in plan.items()
+            if v is None
+        )
         if shutil.disk_usage(dest.parent).free < minimum:
             raise OSError("Недостаточно места / Not enough disk space")
         if archive:
-            z = stack.enter_context(
-                zipfile.ZipFile(tmp, "x", zipfile.ZIP_STORED, allowZip64=True)
-            )
+            z = stack.enter_context(Archive(tmp, "zip" if archive is True else archive))
         else:
             tmp.mkdir()
         for j, k in enumerate(sorted(keys)):
             progress(j, len(keys))
             if not (d / "region" / filename(k)).is_file():
                 raise FileNotFoundError(filename(k))
-            for p in paths(d, k):
-                rel = p.relative_to(d).as_posix()
-                checksum = digest(p)
-                if archive:
-                    z.write(p, rel)
-                else:
-                    target = tmp / rel
-                    target.parent.mkdir(exist_ok=True)
-                    shutil.copy2(p, target)
-                    if digest(target) != checksum:
-                        raise OSError(rel)
-                manifest["files"][rel] = checksum
+            with (
+                tempfile.TemporaryDirectory(dir=tmp.parent) if live else nullcontext()
+            ) as temp:
+                snapshot = stable_region(d, k, Path(temp)) if live else d
+                for rel, source in export_files(snapshot, k, plan[k]):
+                    checksum = (
+                        digest(source)
+                        if isinstance(source, Path)
+                        else hashlib.sha256(source).hexdigest()
+                    )
+                    if archive:
+                        z.add(rel, source)
+                        if z.entries[rel] != checksum:
+                            raise OSError(rel)
+                    else:
+                        target = tmp / rel
+                        target.parent.mkdir(exist_ok=True)
+                        if isinstance(source, Path):
+                            shutil.copy2(source, target)
+                        else:
+                            target.write_bytes(source)
+                        if digest(target) != checksum:
+                            raise OSError(rel)
+                    manifest["files"][rel] = checksum
+        if not manifest["files"]:
+            raise ValueError("Нет записанных чанков / No saved chunks")
         if archive:
-            z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False))
+            z.add("manifest.json", json.dumps(manifest, ensure_ascii=False).encode())
         else:
             write_json(tmp / "manifest.json", manifest)
-    if archive:
-        with zipfile.ZipFile(tmp) as z:
-            for rel, checksum in manifest["files"].items():
-                with z.open(rel) as f:
-                    if hashlib.file_digest(f, "sha256").hexdigest() != checksum:
-                        raise OSError(rel)
-    if dest.exists():
-        raise FileExistsError(dest)
-    tmp.rename(dest)
     return manifest
+
+
+def erase(d, keys, progress=lambda *_: None):
+    """Irreversible finalization only after the entire transaction succeeded."""
+    log = remove(d, keys, None, progress)
+    meta = load(log)
+    old = Path(meta["world"]) / ".terra-history" / log.stem / "old"
+    for rel, (before, after) in meta["files"].items():
+        if after is not None or digest(safe(old, rel)) != before:
+            raise OSError(rel)
+    meta.update(state="erasing", action="delete")
+    write_json(log, meta)
+    for rel in meta["files"]:
+        safe(old, rel).unlink()
+    meta["state"] = "deleted"
+    write_json(log, meta)
+    return log
 
 
 def load(path):
     return json.loads(path.read_text(encoding="utf8"))
 
 
-def safe(d, rel):
+def safe(d, rel, flat=None):
+    if flat is not None:
+        match = MCA.fullmatch(flat)
+        if not match or not rel.startswith("region/"):
+            raise ValueError(rel)
+        name = rel[len("region/") :]
+        ext = re.fullmatch(r"c\.(-?\d+)\.(-?\d+)\.mcc", name)
+        if name != flat and (
+            not ext
+            or tuple(int(x) // 32 for x in ext.groups())
+            != tuple(map(int, match.groups()))
+        ):
+            raise ValueError(rel)
+        path = d / name
+        if path.resolve() != path:
+            raise ValueError(rel)
+        return path
     path = d / rel
     if (
         path.resolve() != path
@@ -239,7 +415,7 @@ def safe(d, rel):
 
 
 class Transaction:
-    def __init__(self, d, action):
+    def __init__(self, d, action, flat=None):
         self.d = d.resolve()
         if any(unresolved(self.d)):
             raise RuntimeError(
@@ -254,6 +430,7 @@ class Transaction:
         self.log = ROOT / (self.id + ".json")
         self.meta = {
             "world": str(self.d),
+            "flat": flat,
             "action": action,
             "state": "preparing",
             "files": {},
@@ -261,7 +438,7 @@ class Transaction:
         write_json(self.log, self.meta)
 
     def stage(self, rel, data):
-        path = safe(self.d, rel)
+        path = safe(self.d, rel, self.meta.get("flat"))
         before = digest(path)
         after = None
         if data is not None:
@@ -284,7 +461,7 @@ class Transaction:
         write_json(self.log, self.meta)
         try:
             for rel, (before, after) in self.meta["files"].items():
-                p = safe(self.d, rel)
+                p = safe(self.d, rel, self.meta.get("flat"))
                 if digest(p) != before:
                     raise OSError(str(p))
                 old = self.store / "old" / rel
@@ -315,7 +492,7 @@ def rollback(log, already_locked=False):
             stack.enter_context(locked(d))
         todo = []
         for rel, (before, after) in meta["files"].items():
-            p = safe(d, rel)
+            p = safe(d, rel, meta.get("flat"))
             old = store / "old" / rel
             now = digest(p)
             if meta["state"] == "applying" and before and not old.exists():
@@ -401,25 +578,38 @@ def unresolved(d=None):
             yield log
 
 
-def restore(a, b, selection, mode="exact", progress=lambda *_: None):
+def restore(a, b, selection, mode="exact", progress=lambda *_: None, masks=None):
     """selection maps region positions to None (whole) or a set of local slots."""
-    a, b = a.resolve(), b.resolve()
-    if a == b or mode not in ("exact", "merge", "missing"):
-        raise ValueError(str(b))
-    dims = [datarange(p / "region") for p in (a, b)]
-    manifest = load(a / "manifest.json") if (a / "manifest.json").exists() else {}
+    src_side, dst_side, kinds = merge_pair(a, b)
+    for k in selection:
+        src_side.file(k)
+        dst_side.file(k)
+    a, b = src_side.base, dst_side.base
+    if mode not in ("exact", "merge", "missing"):
+        raise ValueError(mode)
+    dims = [datarange(side.terrain) for side in (src_side, dst_side)]
+    manifest = (
+        load(a / "manifest.json")
+        if not src_side.flat and (a / "manifest.json").exists()
+        else {}
+    )
     if manifest.get("bounds"):
         dims[0] = tuple(manifest["bounds"])
     if all(dims) and dims[0] != dims[1]:
         raise ValueError(f"Y {dims[0]} ≠ {dims[1]}")
-    va, vb = version(a), version(b)
+    va, vb = [
+        version(endpoint.base)
+        if not endpoint.flat or (root(endpoint.base) / "level.dat").exists()
+        else None
+        for endpoint in (src_side, dst_side)
+    ]
     if va and vb and va > vb:
         raise ValueError(f"DataVersion {va} > {vb}")
     with ExitStack() as locks:
         locks.enter_context(locked(b))
         if root(a) != root(b):
             locks.enter_context(locked(a))
-        tx = Transaction(b, "restore")
+        tx = Transaction(b, "restore", dst_side.path.name if dst_side.flat else None)
         for j, (k, slots) in enumerate(selection.items()):
             progress(j, len(selection))
             if manifest.get("files"):
@@ -431,22 +621,27 @@ def restore(a, b, selection, mode="exact", progress=lambda *_: None):
                 for path in paths(a, k):
                     if expected.get(path.relative_to(a).as_posix()) != digest(path):
                         raise OSError(f"Checksum • {path}")
-            left, right = group(a, k), group(b, k)
-            if not (a / "region" / filename(k)).exists():
+            left, right = src_side.read(k, kinds), dst_side.read(k, kinds)
+            if not src_side.file(k).is_file():
                 raise FileNotFoundError(filename(k))
             selected = set(range(1024)) if slots is None else set(slots)
             if mode != "exact":
                 selected.intersection_update(left["region"])
             if mode == "missing":
                 selected.difference_update(right["region"])
-            for folder in KINDS:
+            for folder in kinds:
                 for i in selected.intersection(left[folder]):
                     validate(left[folder][i], k, i, folder == "region", vb)
-            for name in KINDS:
+            for name in kinds:
                 old = right[name]
                 result = old.copy()
                 for i in selected:
                     src = left[name].get(i)
+                    bits = (masks or {}).get(k, {}).get(i)
+                    if bits is not None:
+                        if not 0 < bits < 1 << 256:
+                            raise ValueError("Block mask")
+                        src = columns.merge(src, old.get(i), bits, name)
                     if src:
                         result[i] = src
                     else:
@@ -457,7 +652,19 @@ def restore(a, b, selection, mode="exact", progress=lambda *_: None):
                 if result == old:
                     continue
                 rel = f"{name}/{filename(k)}"
-                tx.stage(rel, encode(result) if result else None)
-                if result and records(tx.store / "new" / rel, b / name) != result:
+                tx.stage(
+                    rel,
+                    encode(result)
+                    if result or (name == "region" and dst_side.key is not None)
+                    else None,
+                )
+                if (
+                    result
+                    and records(
+                        tx.store / "new" / rel,
+                        dst_side.terrain if name == "region" else b / name,
+                    )
+                    != result
+                ):
                     raise OSError(rel)
         return tx.commit()

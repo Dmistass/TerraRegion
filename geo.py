@@ -30,7 +30,20 @@ OSM = {
     "credit": "© OpenStreetMap contributors · openstreetmap.org/copyright",
     "size": 256,
 }
-locks = [threading.Lock() for _ in range(32)]
+locks = [threading.Lock() for _ in range(257)]
+decoded = OrderedDict()
+memory_lock = threading.Lock()
+
+
+def remember(key, im, expiry):
+    with memory_lock:
+        decoded[key] = (im, expiry)
+        decoded.move_to_end(key)
+        while len(decoded) > 96:
+            decoded.popitem(last=False)
+    return im
+
+
 negative = {}
 
 
@@ -84,15 +97,22 @@ def get(src, z, x, y, cached=False):
     key = hashlib.sha256(
         repr((src["url"], src.get("headers"), z, x, y)).encode()
     ).hexdigest()
-    p = CACHE / key[:2] / (key + ".png")
+    p = src.get("_cache_dir", CACHE) / key[:2] / (key + ".png")
     with locks[int(key[:2], 16) % len(locks)]:
         now = time.time()
+        with memory_lock:
+            if key in decoded:
+                im, expires = decoded[key]
+                if expires > now:
+                    decoded.move_to_end(key)
+                    return im
+                del decoded[key]
         previous = None
         if p.exists():
             try:
                 previous = image(p.read_bytes())
                 if now - p.stat().st_mtime < 7 * 86400:
-                    return previous
+                    return remember(key, previous, now + 300)
             except (OSError, ValueError):
                 pass
         if cached or negative.get(key, 0) > now:
@@ -107,7 +127,7 @@ def get(src, z, x, y, cached=False):
                 temp.replace(p)
             except OSError:
                 pass
-            return result
+            return remember(key, result, now + 300)
         except (OSError, ValueError, sqlite3.Error) as e:
             negative[key] = now + (
                 600
@@ -120,7 +140,7 @@ def get(src, z, x, y, cached=False):
 
 def fallback(src, z, x, y):
     # Reuse an already cached higher-resolution mosaic without additional requests.
-    if z < src["max"]:
+    if z < src["max"] and get(src, z, x, y, True) is None:
         children = [
             get(src, z + 1, x * 2 + i % 2, y * 2 + i // 2, True) for i in range(4)
         ]
@@ -224,7 +244,8 @@ def warp(src, bx, bz, power):
 
 class Geo:
     def __init__(self):
-        self.pool = ThreadPoolExecutor(4)
+        self.workers = 6
+        self.pool = ThreadPoolExecutor(self.workers)
         self.jobs = {}
         self.tiles = OrderedDict()
         self.source = None
@@ -232,8 +253,23 @@ class Geo:
         self.error = ""
         self.generation = 0
 
+    def reset_cache(self):
+        with memory_lock:
+            decoded.clear()
+            negative.clear()
+        self.configure(self.source)
+
     def configure(self, src):
         self.generation += 1
+        for f in list(self.jobs):
+            f.cancel()
+        workers = (src or {}).get("threads", 6)
+        if type(workers) != int or not 1 <= workers <= 32:
+            workers = 6
+        if workers != self.workers:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+            self.workers = workers
+            self.pool = ThreadPoolExecutor(workers)
         self.source = src
         self.tiles.clear()
         self.error = ""
@@ -278,8 +314,12 @@ class Geo:
                     )
                 )
         p.restore()
+        needed = {k for _, k in todo}
+        for f, (generation, k) in list(self.jobs.items()):
+            if (generation != self.generation or k not in needed) and f.cancel():
+                del self.jobs[f]
         for _, k in sorted(todo):
-            if len(self.jobs) >= 6:
+            if len(self.jobs) >= self.workers * 2:
                 break
             if (self.generation, k) not in self.jobs.values():
                 self.jobs[self.pool.submit(warp, self.source, *k)] = (
@@ -294,6 +334,8 @@ class Geo:
                 continue
             del self.jobs[f]
             if generation != self.generation:
+                continue
+            if f.cancelled():
                 continue
             if f.exception():
                 self.error = str(f.exception())

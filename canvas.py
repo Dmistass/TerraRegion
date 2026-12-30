@@ -2,18 +2,20 @@ import os
 from collections import OrderedDict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from math import ceil, floor, log2
+from time import monotonic
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from geo import Geo
 from render import preview, render, terra_native
+from selection import FULL, Selection
 
 
-def render_job(info, sources, stamp, options, part, lod):
-    pixels, errors = render(info, sources, stamp, options, part, lod)
+def render_job(info, sources, stamp, options, part, lod, cache=None):
+    pixels, errors = render(info, sources, stamp, options, part, lod, cache)
     mask = preview(info[0])[0][:, :, 3].copy() if part is None else None
     return pixels, errors, mask
 
@@ -28,9 +30,9 @@ class Map(QWidget):
         self.setMinimumSize(380, 320)
         self.files = {}
         self.geo = Geo()
+        self.tile_dir = None
         self.geo_below = False
-        self.chunk_mode = False
-        self.slots = set()
+
         self.diffs = {}
         self.diff_filter = 0
         self.palette = ["#101419", "#171C23", "#29313C", "#202D3A", "#562834"]
@@ -38,13 +40,20 @@ class Map(QWidget):
         self.overlay_peer = None
         self.mix = 0
         self.wipe = False
-        self.selected = set()
+        self.pick = Selection()
+        self.unit = 512
         self.x = self.z = 0.0
         self.zoom = 0.5
         self.drag = None
         self.select = False
+        self.polygon_mode = False
+        self.vertices = []
+        self.tip = None
+        self.subtract = False
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setContextMenuPolicy(Qt.PreventContextMenu)
         self.grid = self.labels = self.detail = True
-        self.chunks = False
+        self.blocks = self.chunks = False
         self.sources = ()
         self.stamp = ()
         self.options = (0, 16000000, True)
@@ -74,6 +83,16 @@ class Map(QWidget):
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
         self.timer.start(12)
+
+    @property
+    def selected(self):
+        return self.pick.regions
+
+    @selected.setter
+    def selected(self, value):
+        self.pick.clear()
+        self.pick.regions = set(value)
+        self.selection_coords = None
 
     def invalidate(self):
         self.generation += 1
@@ -164,6 +183,7 @@ class Map(QWidget):
                 self.options,
                 part,
                 lod,
+                self.tile_dir,
             )
             self.pending[job] = (self.generation, key)
 
@@ -205,17 +225,85 @@ class Map(QWidget):
     def wheelEvent(self, e):
         self.scale(1.25 ** (e.angleDelta().y() / 120), e.position())
 
-    def mousePressEvent(self, e):
-        if e.button() not in (Qt.LeftButton, Qt.MiddleButton):
+    def cancel_polygon(self):
+        self.vertices.clear()
+        self.tip = None
+        self.update()
+
+    def finish_polygon(self):
+        if len(self.vertices) < 3:
             return
+        self.pick.polygon(
+            self.files, self.vertices, self.unit, "remove" if self.subtract else "add"
+        )
+        self.cancel_polygon()
+        self.selection_coords = None
+        self.changed.emit()
+
+    def keyPressEvent(self, e):
+        if self.vertices:
+            if e.key() in (Qt.Key_Return, Qt.Key_Enter):
+                self.finish_polygon()
+                return
+            if e.key() == Qt.Key_Backspace:
+                self.vertices.pop()
+                self.update()
+                return
+            if e.key() == Qt.Key_Escape:
+                self.cancel_polygon()
+                return
+        super().keyPressEvent(e)
+
+    def mouseDoubleClickEvent(self, e):
+        if self.polygon_mode and self.select and e.button() == Qt.LeftButton:
+            self.finish_polygon()
+        else:
+            super().mouseDoubleClickEvent(e)
+
+    def mousePressEvent(self, e):
+        if (
+            e.button() not in (Qt.LeftButton, Qt.MiddleButton, Qt.RightButton)
+            or self.drag is not None
+        ):
+            return
+        self.setFocus()
+        if self.polygon_mode and self.select and e.button() == Qt.LeftButton:
+            point = self.world(e.position())
+            if not self.vertices:
+                self.subtract = bool(e.modifiers() & Qt.AltModifier)
+            if (
+                len(self.vertices) >= 3
+                and sum((a - b) ** 2 for a, b in zip(point, self.vertices[0]))
+                * self.zoom**2
+                <= 49
+            ):
+                self.finish_polygon()
+            elif not self.vertices or point != self.vertices[-1]:
+                self.vertices.append(point)
+                self.tip = point
+                self.update()
+            return
+        self.pressed_at = monotonic()
+        self.pressed_button = e.button()
+        self.right_drag = False
         self.drag = e.position()
         self.end = self.drag
-        self.box = self.select and e.button() == Qt.LeftButton
+        self.box = e.button() == Qt.RightButton or (
+            self.select and e.button() == Qt.LeftButton
+        )
         self.setCursor(Qt.CrossCursor if self.box else Qt.ClosedHandCursor)
 
     def mouseMoveEvent(self, e):
         p = e.position()
+        if self.vertices:
+            self.tip = self.world(p)
+            self.update()
         if self.drag is not None:
+            if (
+                self.pressed_button == Qt.RightButton
+                and (p - self.drag).manhattanLength() >= 5
+            ):
+                self.right_drag = True
             if not self.box:
                 self.x -= (p.x() - self.end.x()) / self.zoom
                 self.z -= (p.y() - self.end.y()) / self.zoom
@@ -225,7 +313,19 @@ class Map(QWidget):
         self.hover.emit(floor(x), floor(z))
 
     def mouseReleaseEvent(self, e):
-        if self.drag is None:
+        if self.drag is None or e.button() != self.pressed_button:
+            return
+        right = e.button() == Qt.RightButton
+        if (
+            right
+            and not self.right_drag
+            and (e.position() - self.drag).manhattanLength() < 5
+            and monotonic() - self.pressed_at < 0.35
+        ):
+            self.drag = None
+            self.unsetCursor()
+            self.update()
+            self.customContextMenuRequested.emit(e.position().toPoint())
             return
         if (
             not self.box
@@ -245,43 +345,27 @@ class Map(QWidget):
         if self.box:
             x, z = self.world(self.drag)
             a, b = self.world(e.position())
-            lo, hi = sorted((floor(x / 512), floor(a / 512)))
-            top, bottom = sorted((floor(z / 512), floor(b / 512)))
-            if self.chunk_mode:
-                x0, x1 = sorted((floor(x / 16), floor(a / 16)))
-                z0, z1 = sorted((floor(z / 16), floor(b / 16)))
-                if (x1 - x0 + 1) * (z1 - z0 + 1) <= 200000:
-                    cells = {
-                        (u, v)
-                        for u in range(x0, x1 + 1)
-                        for v in range(z0, z1 + 1)
-                        if (u // 32, v // 32) in self.files
-                    }
-                    if e.modifiers() & Qt.AltModifier:
-                        self.slots -= cells
-                    elif len(cells) == 1:
-                        self.slots ^= cells
-                    else:
-                        self.slots |= cells
-                self.drag = None
-                self.unsetCursor()
-                self.changed.emit()
-                self.update()
-                return
-            hits = {k for k in self.files if lo <= k[0] <= hi and top <= k[1] <= bottom}
-            if e.modifiers() & Qt.AltModifier:
-                self.selected -= hits
-            elif e.modifiers() & Qt.ShiftModifier or (lo, top) != (hi, bottom):
-                self.selected |= hits
-            else:
-                self.selected ^= hits
+            action = (
+                "remove"
+                if right or e.modifiers() & Qt.AltModifier
+                else "add"
+                if e.modifiers() & Qt.ShiftModifier
+                else "toggle"
+            )
+            self.pick.apply(
+                self.pick.keys() if right else self.files,
+                (x, z),
+                (a, b),
+                self.unit,
+                action,
+            )
             self.selection_coords = None
             self.changed.emit()
         self.drag = None
         self.unsetCursor()
         self.update()
 
-    def markers(self, p, left, top, s, w, h):
+    def markers(self, p, left, top, s, w, h, selected_only=False):
         # Aggregate distant regions into screen cells, no region content I/O.
         if self.coords is None:
             self.coords = (
@@ -298,6 +382,8 @@ class Map(QWidget):
             (self.coords, (117, 186, 255, 255)),
             (self.selection_coords, (255, 191, 105, 255)),
         ):
+            if selected_only and points is self.coords:
+                continue
             a = (points[:, 0] - left / 512) * s / cell
             b = (points[:, 1] - top / 512) * s / cell
             inside = (a >= 0) & (a < width) & (b >= 0) & (b < height)
@@ -402,10 +488,6 @@ class Map(QWidget):
                         p.setOpacity(self.mix)
                     p.drawImage(rect, other)
                     p.restore()
-            if pos in self.selected:
-                p.fillRect(rect, QColor(62, 139, 255, 86))
-                p.setPen(QPen(QColor("#69acff"), 2))
-                p.drawRect(rect)
             if self.labels and 112 < s < 2500:
                 label = f"r.{x}.{z}"
                 box = QRectF(0, 0, p.fontMetrics().horizontalAdvance(label) + 16, 24)
@@ -442,10 +524,50 @@ class Map(QWidget):
                     p.drawImage(
                         QRectF((x - left / 512) * s, (z - top / 512) * s, s, s), mask
                     )
-        for cx, cz in self.slots:
-            u, v = (cx * 16 - left) * self.zoom, (cz * 16 - top) * self.zoom
-            if -s / 32 <= u < w and -s / 32 <= v < h:
-                p.fillRect(QRectF(u, v, s / 32, s / 32), QColor("#a44289ff"))
+
+        # Always draw the selection last, including at 100% geographic opacity.
+        def highlight(x, z, span):
+            rect = QRectF(
+                (x - left) * self.zoom,
+                (z - top) * self.zoom,
+                max(2, span * self.zoom),
+                max(2, span * self.zoom),
+            )
+            if rect.intersects(QRectF(self.rect())):
+                p.fillRect(rect, QColor(35, 128, 255, 108))
+                p.setPen(QPen(QColor("#071c3b"), 3))
+                p.drawRect(rect)
+                p.setPen(QPen(QColor("#8fd6ff"), 1.5))
+                p.drawRect(rect)
+
+        if s < max(6, (w * h / 3000) ** 0.5):
+            if self.selected:
+                self.markers(p, left, top, s, w, h, True)
+        else:
+            visible = (
+                ((x, z) for x in range(x0, x1) for z in range(z0, z1))
+                if (x1 - x0) * (z1 - z0) < len(self.selected)
+                else self.selected
+            )
+            for k in visible:
+                if k in self.selected and x0 <= k[0] < x1 and z0 <= k[1] < z1:
+                    highlight(k[0] * 512, k[1] * 512, 512)
+        for (rx, rz), items in self.pick.parts.items():
+            if not (x0 <= rx < x1 and z0 <= rz < z1):
+                continue
+            if s < 32:
+                highlight(rx * 512, rz * 512, 512)
+                continue
+            for slot, mask in items.items():
+                bx, bz = rx * 512 + slot % 32 * 16, rz * 512 + slot // 32 * 16
+                if mask == FULL or self.zoom < 0.5:
+                    highlight(bx, bz, 16)
+                else:
+                    while mask:
+                        bit = mask & -mask
+                        i = bit.bit_length() - 1
+                        highlight(bx + i % 16, bz + i // 16, 1)
+                        mask -= bit
         if self.geo.source:
             p.setPen(QColor("#ffffff"))
             p.fillRect(QRectF(0, h - 24, w, 24), QColor("#c0101419"))
@@ -453,7 +575,8 @@ class Map(QWidget):
                 8, h - 7, self.geo.source.get("credit", "") + "  " + self.geo.error
             )
         for enabled, unit, color in [
-            (self.chunks, s / 32, "#44334760"),
+            (self.chunks or (self.select and self.unit <= 16), s / 32, "#667087a4"),
+            (self.blocks or (self.select and self.unit == 1), self.zoom, "#507087a4"),
             (self.grid, s, "#908ca5c3"),
         ]:
             if not enabled or unit < 10:
@@ -470,6 +593,32 @@ class Map(QWidget):
             p.setPen(QColor("#a9c2e5"))
             p.drawText(self.rect(), Qt.AlignCenter, self.hint)
         if self.drag is not None and self.box:
-            p.setPen(QColor("#61a2ff"))
-            p.setBrush(QColor(80, 154, 255, 45))
+            erase = self.pressed_button == Qt.RightButton
+            p.setPen(QColor("#ff887c" if erase else "#61a2ff"))
+            p.setBrush(QColor(255, 80, 70, 50) if erase else QColor(80, 154, 255, 45))
             p.drawRect(QRectF(self.drag, self.end).normalized())
+
+        if self.vertices:
+            points = QPolygonF(
+                [
+                    QPointF((x - left) * self.zoom, (z - top) * self.zoom)
+                    for x, z in self.vertices
+                ]
+            )
+            color = QColor("#ff887c" if self.subtract else "#79baff")
+            p.setRenderHint(QPainter.Antialiasing)
+            p.setPen(QPen(color, 2))
+            fill = QColor(color)
+            fill.setAlpha(45)
+            p.setBrush(fill)
+            preview_points = QPolygonF(points)
+            if self.tip:
+                x, z = self.tip
+                preview_points.append(
+                    QPointF((x - left) * self.zoom, (z - top) * self.zoom)
+                )
+            p.drawPolygon(preview_points)
+            p.setBrush(color)
+            for i, point in enumerate(points):
+                radius = 5 if i == 0 else 3
+                p.drawEllipse(point, radius, radius)

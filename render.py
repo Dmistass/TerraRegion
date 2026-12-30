@@ -38,7 +38,9 @@ def state(p):
             if "=" in pair
         ]
         return name, tuple(sorted(props))
-    return str(p.get("Name") or p["name"]), tuple(
+    if "" in p:
+        return state(p[""])
+    return str(p.get("Name") or p.get("id") or p["name"]), tuple(
         sorted(p.get("Properties", p.get("properties", {})).items())
     )
 
@@ -90,7 +92,7 @@ def surface(data, sources, detail, mode, limit):
         combined = ids * 64 + b
         for key in np.unique(combined):
             i, bi = divmod(int(key), 64)
-            biome = str(biomes["palette"][bi]) if biomes else ""
+            biome = state(biomes["palette"][bi])[0] if biomes else ""
             props = state(states["palette"][i])[1]
             idx = cols[combined == key]
             colors[idx, :, :, :3] = material(sources, names[i], props, biome, detail)
@@ -196,16 +198,16 @@ def save(pixels, target):
         _slots.release()
 
 
-def render(info, sources, stamp, options, part, lod):
+def render(info, sources, stamp, options, part, lod, cache=None):
     global _last_stamp
     if stamp != _last_stamp:
         material.cache_clear()
         tile.cache_clear()
         _last_stamp = stamp
     key = hashlib.sha256(
-        repr((10, info, sources, stamp, options, part, bool(terra_native))).encode()
+        repr((11, info, sources, stamp, options, part, bool(terra_native))).encode()
     ).hexdigest()
-    target = CACHE / key[:2] / f"{key}-{lod}.png"
+    target = (cache or CACHE) / key[:2] / f"{key}-{lod}.png"
     try:
         with Image.open(target) as im:
             if im.size == (lod, lod):

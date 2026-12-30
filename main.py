@@ -1,6 +1,5 @@
 import math
 import multiprocessing
-import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from math import floor
@@ -18,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QListWidget,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -26,16 +26,25 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+import cache_store
 from canvas import Map
+from coordinates import parse
 from dimensions import scan_dimension
 from geo import terra
 from preferences import Preferences, location
-from render import terra_native
+from render import surface, terra_native
 from textures import MC, automatic
-from tools_ui import Tools, inspect_slot, stop_map
-from world import discover, occupied
+from tools_ui import Tools, inspect_slot, settings, stop_map, world_root
+from world import chunk, discover, header, occupied
 
 STYLE = """
+QPushButton#danger{background:#562834;color:#ffb5bd;border:1px solid #924459;}
+QPushButton#danger:hover{background:#793142;}
+QTabWidget::pane{border:1px solid #354153;border-radius:6px;}
+QTabBar::tab{background:#232c39;color:#adbbcf;padding:8px 18px;margin-right:4px;border-top-left-radius:5px;border-top-right-radius:5px;}
+QTabBar::tab:selected{background:#3267c6;color:white;}
+QMenu{background:#202937;border:1px solid #40526a;padding:5px;}
+QMenu::item{padding:9px 16px;} QMenu::item:selected{background:#3267c6;}
 QScrollBar:vertical{background:#121820;width:10px;} QScrollBar::handle:vertical{background:#40526a;min-height:36px;border-radius:4px;} QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical{height:0;}
 QWidget{background:#181d25;color:#e4eaf3;font:10pt "Segoe UI";}
 QLabel#brand{color:#8fbaff;font:bold 15pt "Segoe UI";}
@@ -45,6 +54,7 @@ QPushButton,QComboBox,QSpinBox,QLineEdit{background:#232c39;border:1px solid #35
 QPushButton:hover,QComboBox:hover{background:#303e53;}
 QPushButton:checked,QPushButton#primary{background:#3267c6;color:white;border:1px solid #487feb;}
 QPushButton#primary:hover{background:#427cdb;}
+QPushButton#primary:disabled{background:#242d3b;color:#8795aa;border-color:#374251;}
 QCheckBox{spacing:9px;padding:4px;}
 QCheckBox::indicator{width:14px;height:14px;border:1px solid #526480;border-radius:4px;}
 QCheckBox::indicator:checked{background:#669fff;border:1px solid #95c1ff;}
@@ -67,6 +77,8 @@ class Window(Tools, QWidget):
             self.prefs.number("height", 800, 350, 10000),
         )
         self.map = m = Map()
+        self.cache_dir = cache_store.directory(self.prefs.string("cacheDir"))
+        m.tile_dir = self.cache_dir / "tiles"
         self.io = ThreadPoolExecutor(2)
         self.job = None
         self.folder = None
@@ -82,18 +94,19 @@ class Window(Tools, QWidget):
         body = QHBoxLayout()
         layout.addLayout(body, 1)
         panel = QWidget()
-        panel.setFixedWidth(238)
+        panel.setFixedWidth(213)
         side = QVBoxLayout(panel)
         side.setContentsMargins(0, 0, 12, 0)
         side.setSpacing(6)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.NoFrame)
-        scroll.setFixedWidth(256)
+        scroll.setFixedWidth(230)
         scroll.setWidget(panel)
-        body.addWidget(scroll)
-        m.setContextMenuPolicy(Qt.CustomContextMenu)
-        m.customContextMenuRequested.connect(self.chunk_list)
+        left = QVBoxLayout()
+        body.addLayout(left)
+        left.addWidget(scroll, 1)
+        m.customContextMenuRequested.connect(self.context_menu)
         body.addWidget(m, 1)
         bottom = QHBoxLayout()
         layout.addLayout(bottom)
@@ -125,16 +138,26 @@ class Window(Tools, QWidget):
             tr(label(side, "", "heading"), ru, en)
 
         label(top, "TerraRegion", "brand")
-        top.addSpacing(15)
+
         button(top, "Открыть мир", "Open world", self.open_folder).setObjectName(
             "primary"
         )
         button(top, "Файл MCA", "MCA file", self.open_file)
-        self.tool = button(top, "Выбор регионов", "Select regions", self.tool_change)
+        self.tool = button(top, "Выделение", "Select", self.tool_change)
         self.tool.setCheckable(True)
+        self.poly = button(top, "Полигон", "Polygon", self.polygon_change)
+        self.poly.setCheckable(True)
+        self.unit = QComboBox()
+        self.unit.setMinimumWidth(108)
+        self.unit.activated.connect(self.change_unit)
+        self.unit.currentIndexChanged.connect(self.unit_changed)
+        top.addWidget(self.unit)
         button(top, "Весь мир", "Fit world", lambda: m.fit(m.files))
+        self.search_kind = QComboBox()
+        self.search_kind.addItems([""] * 5)
+        top.addWidget(self.search_kind)
         self.search = QLineEdit()
-        self.search.setPlaceholderText("X Z   /   r.0.0.mca")
+        self.search.setPlaceholderText("X Z   /   r.0.0   /   55.75, 37.61")
         self.search.returnPressed.connect(self.jump)
         top.addWidget(self.search, 1)
         button(top, "Перейти", "Go", self.jump)
@@ -146,17 +169,18 @@ class Window(Tools, QWidget):
         heading("МИР", "WORLD")
         self.name = label(side)
         self.name.setWordWrap(True)
+        self.name.setTextFormat(Qt.PlainText)
+        self.rename = button(
+            side,
+            "Псевдоним мира",
+            "World alias",
+            lambda: self.edit_alias(self.world_path, self),
+        )
         self.dim = QComboBox()
         self.dim.setMinimumContentsLength(8)
         self.dim.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.dim.currentIndexChanged.connect(self.load_dim)
         side.addWidget(self.dim)
-        self.groups = []
-        self.sites = QComboBox()
-        self.sites.setVisible(False)
-        self.sites.setToolTip("Группы регионов / Region groups")
-        self.sites.activated.connect(lambda i: m.fit(self.groups[i]))
-        side.addWidget(self.sites)
         self.count = label(side, "", "muted")
         heading("ПОВЕРХНОСТЬ", "SURFACE")
         self.mode = QComboBox()
@@ -175,38 +199,32 @@ class Window(Tools, QWidget):
         for ru, en, attr in [
             ("Сетка регионов", "Region grid", "grid"),
             ("Сетка чанков", "Chunk grid", "chunks"),
+            ("Сетка блоков", "Block grid", "blocks"),
             ("Подписи", "Labels", "labels"),
-            ("Текстуры вблизи", "Close-up textures", "detail"),
         ]:
             self.layers[attr] = check(
                 ru, en, getattr(m, attr), lambda on, a=attr: self.layer(a, on)
             )
-        self.pack = label(side, "", "muted")
-        self.pack.setWordWrap(True)
-        row = QHBoxLayout()
-        side.addLayout(row)
-        button(row, "JAR / ZIP", "JAR / ZIP", self.resources)
-        button(row, "Авто", "Auto", lambda: self.set_sources(None))
+        self.layers["detail"] = check(
+            "Текстуры вблизи",
+            "Close-up textures",
+            m.detail,
+            lambda on: self.layer("detail", on),
+        )
         heading("ИНСПЕКТОР", "INSPECTOR")
         self.inspector = label(side, "", "status")
         self.inspector.setWordWrap(True)
-        heading("ВЫДЕЛЕНИЕ", "SELECTION")
-        self.selection = label(side)
-        row = QHBoxLayout()
-        side.addLayout(row)
-        button(row, "Показать", "Fit", lambda: m.fit(m.selected))
-        button(row, "Снять", "Clear", lambda: self.choose(set()))
-        self.init_tools(side, button, check, heading)
-        button(
-            top,
-            "Карты",
-            "Maps",
-            lambda: scroll.ensureWidgetVisible(self.geo_on, 0, 180),
+        self.totals = label(side, "", "status")
+        self.totals.setWordWrap(True)
+        self.details = button(
+            side, "Всё выделение", "Selection details", self.selection_details
         )
-        button(top, "Бекап", "Backup", self.backup)
+        self.init_tools(side, button, check, heading)
+        self.settings_button = button(
+            left, "Настройки", "Settings", lambda: settings(self)
+        )
+        self.right_panel(body, button, tr, label)
         side.addStretch()
-        self.help = label(side, "", "muted")
-        self.help.setWordWrap(True)
         self.status = label(bottom, "", "status")
         bottom.addStretch()
         self.progress = label(bottom, "", "muted")
@@ -221,13 +239,20 @@ class Window(Tools, QWidget):
             ("Ctrl+A", lambda: self.choose(set(m.files))),
             ("Ctrl+D", lambda: self.choose(set())),
             ("Home", lambda: m.fit(m.files)),
-            ("F", lambda: m.fit(m.selected)),
-            ("Esc", lambda: self.tool.setChecked(False) or self.tool_change()),
+            ("F", self.fit_selection),
+            ("Esc", self.escape_selection),
             ("F5", self.load_dim),
-            ("Ctrl+E", lambda: self.files_action("copy")),
+            (
+                "Ctrl+E",
+                lambda: self.files_action("copy") if self.workflow == 0 else None,
+            ),
             (
                 "Delete",
-                lambda: None if self.search.hasFocus() else self.files_action("trash"),
+                lambda: (
+                    self.files_action("erase")
+                    if self.workflow == 1 and not self.search.hasFocus()
+                    else None
+                ),
             ),
             ("Ctrl+Z", self.history),
             ("Ctrl+I", lambda: self.choose(set(m.files) - m.selected)),
@@ -338,15 +363,60 @@ class Window(Tools, QWidget):
             ]
         ):
             self.mode.setItemText(i, self.t(*pair))
+        for i, pair in enumerate(
+            [
+                ("Авто", "Auto"),
+                ("Регион", "Region"),
+                ("Блок", "Block"),
+                ("Гео", "Geo"),
+                ("Чанк", "Chunk"),
+            ]
+        ):
+            self.search_kind.setItemText(i, self.t(*pair))
+        self.search.setToolTip(
+            self.t(
+                "При неоднозначности выберите формат слева.",
+                "Choose a format on the left for ambiguous input.",
+            )
+            + "\nr.-12.3.mca   |   region -12 3   |   X: -55 Z: 643   |   /tp 10 64 25\n55.75, 37.61   |   55°45′N 37°36′E"
+        )
+        self.action_labels()
         self.tool_change()
         self.refresh()
 
+    def escape_selection(self):
+        if self.map.vertices:
+            self.map.cancel_polygon()
+        else:
+            self.tool.setChecked(False)
+            self.tool_change()
+
+    def polygon_change(self):
+        self.tool.setChecked(True)
+        self.tool_change()
+
     def tool_change(self):
         self.map.select = self.tool.isChecked()
+        if not self.map.select:
+            self.poly.setChecked(False)
+        self.map.polygon_mode = self.poly.isChecked()
+        if not self.map.polygon_mode:
+            self.map.cancel_polygon()
+        self.poly.setToolTip(
+            self.t(
+                "ЛКМ • вершина, двойной клик или Enter • замкнуть, Backspace • назад, Alt • вычесть",
+                "Click for vertices, double-click or Enter to close, Backspace to undo, Alt to subtract",
+            )
+        )
         self.help.setText(
             self.t(
-                "Клик или рамка • Alt убирает\nСредняя кнопка двигает карту",
-                "Click or drag • Alt subtracts\nMiddle button pans",
+                "ЛКМ • вершина\nEnter • замкнуть\nEsc • отменить",
+                "Click for vertices\nEnter to close\nEsc to cancel",
+            )
+            if self.map.polygon_mode
+            else self.t(
+                "ЛКМ • выбор, ПКМ рамкой • снять\nСредняя кнопка двигает карту",
+                "Left to select, right drag to subtract\nMiddle button pans",
             )
             if self.map.select
             else self.t(
@@ -370,36 +440,112 @@ class Window(Tools, QWidget):
         self.map.invalidate()
 
     def choose(self, positions):
+        self.map.cancel_polygon()
         self.map.selected = positions
         self.map.selection_coords = None
         self.map.update()
         self.refresh()
 
     def jump(self):
-        text = self.search.text().strip()
-        if text.lower().startswith("geo "):
-            return self.locate(text[4:])
-        if "," in text and "." in text:
-            return self.locate(text)
-        match = re.fullmatch(r"r\.(-?\d+)\.(-?\d+)(?:\.mca)?", text)
-        if len(text) > 80:
-            return self.search.selectAll()
-        if match:
-            x, z = [int(v) * 512 + 256 for v in match.groups()]
-        else:
-            parts = text.replace(",", " ").split()
-            if len(parts) not in (2, 3) or not all(
-                re.fullmatch(r"-?\d{1,9}(?:\.\d+)?", v) for v in parts
-            ):
-                return self.search.selectAll()
-            x, z = float(parts[0]), float(parts[-1])
-        if max(abs(x), abs(z)) > 1000000000:
-            return self.search.selectAll()
+        try:
+            kind, (x, z) = parse(
+                self.search.text(),
+                ["auto", "region", "mc", "geo", "chunk"][
+                    self.search_kind.currentIndex()
+                ],
+                (self.map.x, self.map.z),
+            )
+            if kind == "geo":
+                return self.locate(f"{x:.12f} {z:.12f}")
+            step = {"region": 512, "chunk": 16, "mc": 1}[kind]
+            if step > 1:
+                x, z = x * step + step // 2, z * step + step // 2
+            if max(abs(x), abs(z)) > 1000000000:
+                raise ValueError
+        except (ValueError, OverflowError, KeyError):
+            self.search.selectAll()
+            from PySide6.QtWidgets import QToolTip
+
+            QToolTip.showText(
+                self.search.mapToGlobal(self.search.rect().bottomLeft()),
+                self.t("Проверьте координаты", "Check coordinates"),
+                self.search,
+            )
+            return
         self.map.x, self.map.z = x, z
-        self.map.zoom = max(self.map.zoom, 0.8)
+        self.map.zoom = (
+            min(self.map.height(), self.map.width()) * 0.9 / 512
+            if kind == "region"
+            else max(self.map.zoom, 4 if kind == "chunk" else 0.8)
+        )
         self.map.update()
         self.inspect(floor(x), floor(z))
         self.map.setFocus()
+
+    def context_menu(self, point, view=None):
+        m = view or self.map
+        x, z = map(floor, m.world(point))
+        src = self.sources[self.source.currentIndex()]
+        menu = QMenu(self)
+
+        def entry(title, value):
+            a = menu.addAction(title + "    " + value)
+            a.triggered.connect(
+                lambda checked=False: QApplication.clipboard().setText(value)
+            )
+
+        entry(self.t("Копировать регион", "Copy region"), f"{x // 512}.{z // 512}")
+        entry(self.t("Файл региона", "Region file"), f"r.{x // 512}.{z // 512}.mca")
+        entry(self.t("Блок X Z", "Block X Z"), f"{x} {z}")
+        k = x // 512, z // 512
+        if k in m.files:
+
+            def copy_xyz():
+                def read_height(cb):
+                    with m.files[k][0].open("rb") as f:
+                        slot = (z // 16 % 32) * 32 + x // 16 % 32
+                        loc = int(header(f)[slot])
+                        if not loc:
+                            return None
+                        data = chunk(f, loc, x // 16, z // 16)
+                        _, h, _ = surface(data, (), False, *m.options[:2])
+                        return int(h[z % 16, x % 16])
+
+                try:
+                    from tools_ui import run
+
+                    y = run(self, menu.parentWidget(), read_height)
+                    if y is None or y == -100000:
+                        raise ValueError(
+                            self.t("Нет видимого блока", "No visible block")
+                        )
+                    QApplication.clipboard().setText(f"{x} {y} {z}")
+                except (ValueError, RuntimeError, KeyError, OSError) as exc:
+                    QMessageBox.warning(self, "TerraRegion", str(exc))
+
+            menu.addAction(
+                self.t("Скопировать блок X Y Z", "Copy block X Y Z"), copy_xyz
+            )
+        entry(self.t("Чанк", "Chunk"), f"{x // 16} {z // 16}")
+        try:
+            lat, lon = terra.to_geo(x - src.get("dx", 0), z - src.get("dz", 0))
+            if not math.isfinite(lat + lon):
+                raise ValueError
+            entry(
+                self.t("Широта, долгота", "Latitude, longitude"),
+                f"{lat:.8f}, {lon:.8f}",
+            )
+        except (ValueError, ArithmeticError, IndexError):
+            menu.addAction(
+                self.t("Вне проекции BTE", "Outside BTE projection")
+            ).setEnabled(False)
+        if m is self.map and (x // 512, z // 512) in m.files:
+            menu.addSeparator()
+            menu.addAction(
+                self.t("Список чанков…", "Chunk list…"), lambda: self.chunk_list(point)
+            )
+        menu.exec(m.mapToGlobal(point))
+        menu.deleteLater()
 
     def open_folder(self):
         path = QFileDialog.getExistingDirectory(
@@ -422,7 +568,9 @@ class Window(Tools, QWidget):
             version, folders = discover(path)
         except Exception as e:  # noqa: BLE001 - display errors at the UI boundary
             return QMessageBox.warning(self, "TerraRegion", str(e))
+        self.merge_target = None
         self.folder = Path(path).resolve()
+        self.world_path = world_root(self.folder)
         self.prefs.remember(
             "mca" if self.folder.is_file() else "world", self.folder.parent
         )
@@ -445,14 +593,12 @@ class Window(Tools, QWidget):
         if path:
             self.loaded = False
             self.saved_camera = None
-            self.groups = []
             self.map.files = {}
             self.map.bounds = None
             self.choose(set())
             self.map.invalidate()
             self.info = None
             self.inspect_job = None
-            self.sites.hide()
             self.job = self.io.submit(scan_dimension, path)
             self.refresh()
 
@@ -569,17 +715,13 @@ class Window(Tools, QWidget):
         )
         if not m.files:
             m.update()
+        self.rename.setEnabled(bool(self.folder))
+        self.name.setToolTip(str(self.folder or ""))
         self.name.setText(
-            f"{self.folder.name}  ·  {self.version}"
+            f"{self.prefs.world_name(self.world_path)}  ·  {self.version}"
             if self.folder
             else self.t("Откройте мир Java Edition", "Open a Java Edition world")
         )
-        self.pack.setText(
-            m.sources[0].name
-            if m.sources
-            else self.t("Встроенная палитра", "Built-in palette")
-        )
-        engine = "C++" if terra_native else "Python"
         height = ""
         if m.bounds:
             low, high = m.bounds
@@ -590,14 +732,38 @@ class Window(Tools, QWidget):
             )
             height = f"\n{source}   Y {low} … {high}"
         self.count.setText(
-            self.t("Регионов  ", "Regions  ")
-            + str(len(m.files))
-            + "   ·   "
-            + engine
-            + height
+            self.t("Регионов  ", "Regions  ") + str(len(m.files)) + height
         )
-        size = sum(m.files[k][1] for k in m.selected)
-        self.selection.setText(f"{len(m.selected)}    /    {size / 1048576:.2f} MB")
+        regions, chunks, blocks = m.pick.counts()
+        self.selection.setText(
+            self.t(
+                f"Регионов   {regions}\nЧанков   {chunks}\nСтолбцов   {blocks}",
+                f"Regions   {regions}\nChunks   {chunks}\nColumns   {blocks}",
+            )
+        )
+        keys = m.pick.keys()
+        self.details.setVisible(bool(keys))
+        self.totals.setVisible(bool(keys))
+        if keys:
+            touched = regions * 1024 + sum(map(len, m.pick.parts.values()))
+            area = (regions * 1024 + chunks) * 256 + blocks
+            size = sum(m.files[k][1] for k in keys if k in m.files)
+            self.totals.setText(
+                self.t("Выделено", "Selection")
+                + "\n"
+                + self.t(
+                    f"Регионов затронуто  {len(keys)}\nЧанков затронуто  {touched}\nПлощадь XZ  {area:,}\nФайлы MCA  {size / 1048576:.2f} MB",
+                    f"Regions touched  {len(keys)}\nChunks touched  {touched}\nXZ area  {area:,}\nMCA files  {size / 1048576:.2f} MB",
+                )
+            )
+            self.totals.setToolTip(
+                self.t(
+                    "Размер целых файлов рельефа, включая невыбранные части",
+                    "Entire terrain files, including unselected parts",
+                )
+            )
+        for btn in self.file_buttons:
+            btn.setEnabled(bool(regions or chunks))
         self.display()
 
     def poll(self):
@@ -605,7 +771,7 @@ class Window(Tools, QWidget):
         if self.job and self.job.done():
             job, self.job = self.job, None
             try:
-                m.files, self.groups, m.bounds, m.configured = job.result()
+                m.files, m.bounds, m.configured = job.result()
                 self.loaded = True
                 m.coords = None
                 self.height_input.setRange(
@@ -613,11 +779,6 @@ class Window(Tools, QWidget):
                 )
             except Exception as e:  # noqa: BLE001 - display errors at the UI boundary
                 QMessageBox.warning(self, "TerraRegion", str(e))
-            self.sites.clear()
-            for group in self.groups:
-                x, z = group[0]
-                self.sites.addItem(f"r.{x}.{z}    ({len(group)})")
-            self.sites.setVisible(len(self.groups) > 1)
             if self.loaded and self.saved_camera:
                 m.x, m.z, m.zoom = self.saved_camera
                 self.saved_camera = None
@@ -625,8 +786,6 @@ class Window(Tools, QWidget):
                 m.update()
             else:
                 m.fit(m.files)
-                if m.zoom * 512 < 24 and self.groups:
-                    m.fit(self.groups[0])
             self.refresh()
         if self.inspect_job and self.inspect_job[1].done():
             p, f = self.inspect_job

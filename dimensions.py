@@ -6,7 +6,7 @@ from zipfile import BadZipFile, ZipFile
 
 import nbtlib
 
-from world import MCA, chunk, occupied, scan
+from world import MCA, chunk, index, occupied
 
 
 def resource(pack, rel):
@@ -126,10 +126,10 @@ def sample(files):
 
 
 def scan_dimension(path):
-    files, groups = scan(path)
+    files = index(path)
     folder = path.parent if path.is_file() else path
     try:
         configured = datarange(folder)
     except (ValueError, TypeError, KeyError, OSError, AttributeError):
         configured = None
-    return files, groups, configured or sample(files), bool(configured)
+    return files, configured or sample(files), bool(configured)
