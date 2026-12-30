@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local test fixtures, performance tools and portable preferences
+/tests/
+TerraRegion.json
+TerraRegion.json.*

@@ -1,0 +1,6 @@
+PySide6-Essentials>=6.8,<7
+numpy>=2,<3
+pillow>=11
+nbtlib==2.0.4
+lz4>=4
+terrapyconvert==1.0.1
